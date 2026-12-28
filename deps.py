@@ -14,6 +14,9 @@ Usage:
                                          bypass the cooldown for PACKAGE and upgrade it
     ./deps.py prune                      drop overrides the cooldown window has caught up with
 
+`upgrade` and `security` audit the new lock before installing anything, and roll
+back if it adds known vulnerabilities or if the audit can't run.
+
 `check` exits with 1 when known vulnerabilities are found, so it can gate CI.
 Uses only the standard library and the `uv` binary.
 """
@@ -42,8 +45,22 @@ LOCKFILE = ROOT / "uv.lock"
 OVERRIDES_TABLE = "[tool.uv.exclude-newer-package]"
 AUDIT_FLAGS = ("--preview-features", "audit-command,json-output")
 
-# These would silently replace the cooldown configured in pyproject.toml.
-IGNORED_ENV = ("UV_EXCLUDE_NEWER", "UV_EXCLUDE_NEWER_PACKAGE")
+PYPI_INDEX = "https://pypi.org/simple"
+PYPI_FILES = "https://files.pythonhosted.org/"
+
+# These would silently replace the cooldown or the package index configured in
+# pyproject.toml.
+IGNORED_ENV = (
+    "UV_EXCLUDE_NEWER",
+    "UV_EXCLUDE_NEWER_PACKAGE",
+    "UV_CONFIG_FILE",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+    "UV_FIND_LINKS",
+    "UV_INDEX_STRATEGY",
+)
 ENV = {k: v for k, v in os.environ.items() if k not in IGNORED_ENV}
 
 
@@ -161,7 +178,7 @@ def preflight(cfg: Config) -> None:
         die("uv.lock not found; run: uv lock")
     for var in IGNORED_ENV:
         if var in os.environ:
-            warn(f"ignoring ${var}, the cooldown comes from pyproject.toml")
+            warn(f"ignoring ${var}, resolver settings come from pyproject.toml")
     # An uv too old to parse [tool.uv] would warn and resolve with no cooldown.
     have = re.search(r"(\d+(?:\.\d+)+)", uv("--version").stdout)
     need = re.fullmatch(r"\s*>=\s*(\d+(?:\.\d+)*)\s*", cfg.required_uv or "")
@@ -174,9 +191,39 @@ def _comparable(value: object) -> object:
     return fmt_ts(ts) if ts else value
 
 
+def artifact_problems(cfg: Config, packages: list[dict]) -> list[str]:
+    """Check every locked file ourselves: from PyPI, hashed, outside the cooldown.
+
+    uv only records which cooldown it was given, and a user-level uv.toml can
+    still point it at another index, so neither is taken on trust.
+    """
+    problems = []
+    for pkg in packages:
+        name, source = normalize(pkg["name"]), pkg.get("source")
+        label = f"{name} {pkg.get('version', '?')}"
+        if source == {"editable": "."}:
+            continue  # aurora itself
+        if source != {"registry": PYPI_INDEX}:
+            problems.append(f"{label}: unexpected source {source}")
+            continue
+        # An override that isn't a timestamp is unmanaged: no cutoff to enforce.
+        cutoff = cfg.override_cutoff(name) if name in cfg.overrides else cfg.window_start
+        for file in pkg.get("wheels", []) + ([pkg["sdist"]] if "sdist" in pkg else []):
+            url = file.get("url", "")
+            if not url.startswith(PYPI_FILES):
+                problems.append(f"{label}: file not hosted on PyPI: {url}")
+            if not file.get("hash", "").startswith("sha256:"):
+                problems.append(f"{label}: no sha256 hash for {url}")
+            uploaded = parse_ts(str(file.get("upload-time", "")))
+            if cutoff and (uploaded is None or uploaded > cutoff):
+                problems.append(f"{label}: uploaded {uploaded or 'at an unknown time'}, cutoff {cutoff}")
+    return problems
+
+
 def verify_lock(cfg: Config) -> None:
-    """Refuse to continue unless uv.lock was resolved with our cooldown."""
-    options = tomllib.loads(LOCKFILE.read_text()).get("options", {})
+    """Refuse to continue unless uv.lock was resolved from PyPI with our cooldown."""
+    data = tomllib.loads(LOCKFILE.read_text())
+    options = data.get("options", {})
     span = parse_duration(options.get("exclude-newer-span", ""))
     if span != cfg.cooldown:
         die(
@@ -187,6 +234,8 @@ def verify_lock(cfg: Config) -> None:
     locked = {normalize(k): _comparable(v) for k, v in options.get("exclude-newer-package", {}).items()}
     if locked != {k: _comparable(v) for k, v in cfg.overrides.items()}:
         die("uv.lock per-package overrides differ from pyproject.toml; run: uv lock")
+    if problems := artifact_problems(cfg, data.get("package", [])):
+        die("refusing uv.lock:\n  " + "\n  ".join(problems))
 
 
 def locked_versions() -> dict[str, list[str]]:
@@ -216,7 +265,9 @@ def parse_changes(output: str) -> dict[str, tuple[str, str, str]]:
 
 
 def lock(*args: str, dry_run: bool = False) -> dict[str, tuple[str, str, str]]:
-    proc = uv("lock", *args, *(["--dry-run"] if dry_run else []))
+    # Without a wheel, uv runs a package's build script just to read its metadata.
+    # `check` resolves with the cooldown off, so that could be a hijacked release.
+    proc = uv("lock", "--no-build", *args, *(["--dry-run"] if dry_run else []))
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr)
         die(f"uv lock {' '.join(args)} failed")
@@ -231,12 +282,42 @@ def sync() -> None:
 
 def audit() -> dict | None:
     proc = uv("audit", "--frozen", *AUDIT_FLAGS, "--output-format", "json")
+    # Exits with 1 on findings. The JSON schema is a preview, so a missing key
+    # must count as a failed audit, not as a clean one.
     try:
-        return json.loads(proc.stdout)
+        report = json.loads(proc.stdout) if proc.returncode in (0, 1) else {}
     except json.JSONDecodeError:
-        sys.stderr.write(proc.stderr)
-        warn("uv audit failed, vulnerability status unknown")
-        return None
+        report = {}
+    if "vulnerabilities" in report and "adverse_statuses" in report:
+        return report
+    sys.stderr.write(proc.stderr)
+    warn("uv audit failed, vulnerability status unknown")
+    return None
+
+
+def require_audit() -> dict:
+    if (report := audit()) is None:
+        die("refusing to change dependencies without a working audit")
+    return report
+
+
+def blockers(report: dict) -> set[tuple[str, str]]:
+    """(package, problem) pairs an upgrade must not add."""
+    vulns = {(v["dependency"]["name"], v["id"]) for v in report["vulnerabilities"]}
+    # Archived or deprecated is worth a look (print_vulns shows it), but PyPI
+    # quarantines projects suspected of being malicious.
+    return vulns | {
+        (s["name"], s["status"]) for s in report["adverse_statuses"] if s["status"] == "quarantined"
+    }
+
+
+def audit_new_lock(before: dict) -> dict:
+    """Audit the new lock, refusing problems the old one (`before`) didn't have."""
+    report = require_audit()
+    if added := blockers(report) - blockers(before):
+        die("the new lock adds known problems, not installing it:\n  "
+            + "\n  ".join(f"{name}: {problem}" for name, problem in sorted(added)))
+    return report
 
 
 # --- PyPI -------------------------------------------------------------------
@@ -352,7 +433,7 @@ def print_vulns(report: dict, only: str | None = None) -> int:
 
 
 def cmd_check(cfg: Config, _: argparse.Namespace) -> int:
-    if uv("lock", "--check").returncode != 0:
+    if uv("lock", "--check", "--no-build").returncode != 0:
         warn("uv.lock is out of date with pyproject.toml; run: uv lock")
     else:
         verify_lock(cfg)
@@ -418,11 +499,16 @@ def cmd_upgrade(cfg: Config, args: argparse.Namespace) -> int:
         if input("\nApply? [y/N] ").strip().lower() not in ("y", "yes"):
             info("aborted, nothing changed")
             return 1
+    before = require_audit()
     with Rollback():
         changes = lock(*flags)
         verify_lock(cfg)
+        report = audit_new_lock(before)
     print("\nLocked:")
     print_changes(changes, cfg.direct)
+    print("\nKnown vulnerabilities (uv audit):")
+    if not print_vulns(report):
+        print("  none")
     if not args.no_sync:
         sync()
     info("review and commit pyproject.toml and uv.lock")
@@ -449,6 +535,7 @@ def cmd_security(cfg: Config, args: argparse.Namespace) -> int:
 
     reason = " ".join((args.reason or "").split())
     spec = f"{name}=={version}" if version else name
+    before = require_audit()
     with Rollback():
         if cutoff <= cfg.window_start:
             info(f"{spec} is already outside the cooldown window, no override needed")
@@ -464,20 +551,18 @@ def cmd_security(cfg: Config, args: argparse.Namespace) -> int:
             info(f"it expires on {fmt_date(cutoff + cfg.cooldown)}; remove it then with ./deps.py prune")
         changes = lock("--upgrade-package", spec)
         verify_lock(cfg)
+        report = audit_new_lock(before)
 
     if changes:
         print("\nLocked:")
         print_changes(changes, cfg.direct)
     else:
         info(f"{name} unchanged at {', '.join(locked_versions()[name])}")
+    print(f"\nRemaining vulnerabilities in {name}:")
+    if not print_vulns(report, only=name):
+        print("  none known")
     if not args.no_sync:
         sync()
-
-    print(f"\nRemaining vulnerabilities in {name}:")
-    if (report := audit()) is None:
-        print("  unknown, the audit failed")
-    elif not print_vulns(report, only=name):
-        print("  none known")
     info("review and commit pyproject.toml and uv.lock")
     return 0
 

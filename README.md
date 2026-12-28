@@ -352,7 +352,7 @@ Nothing uploaded to PyPI in the last **7 days** is ever locked (`exclude-newer =
 ./deps.py prune                    # drop overrides once the 7-day window has caught up with them
 ```
 
-`security` adds a per-package entry to `[tool.uv.exclude-newer-package]` that admits uploads only up to that release (or up to now, if no version is given). It then upgrades just that package. Every other package stays under the cooldown. Commit `pyproject.toml` and `uv.lock` afterwards.
+`security` adds a per-package entry to `[tool.uv.exclude-newer-package]` that admits uploads only up to that release (or up to now, if no version is given). It then upgrades just that package. Every other package stays under the cooldown. Both `upgrade` and `security` audit the new lockfile before installing anything, and roll back if it adds known vulnerabilities or the audit can't run. Commit `pyproject.toml` and `uv.lock` afterwards.
 
 ---
 
